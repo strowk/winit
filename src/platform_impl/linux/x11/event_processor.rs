@@ -9,9 +9,10 @@ use x11_dl::xinput2::{
     XILeaveEvent, XIModifierState, XIRawEvent,
 };
 use x11_dl::xlib::{
-    self, Display as XDisplay, Window as XWindow, XAnyEvent, XClientMessageEvent, XConfigureEvent,
-    XDestroyWindowEvent, XEvent, XExposeEvent, XKeyEvent, XMapEvent, XPropertyEvent,
-    XReparentEvent, XSelectionEvent, XVisibilityEvent, XkbAnyEvent, XkbStateRec,
+    self, Display as XDisplay, Window as XWindow, XAnyEvent, XButtonEvent, XClientMessageEvent,
+    XConfigureEvent, XDestroyWindowEvent, XEvent, XExposeEvent, XKeyEvent, XMapEvent,
+    XMotionEvent, XPropertyEvent, XReparentEvent, XSelectionEvent, XVisibilityEvent, XkbAnyEvent,
+    XkbStateRec,
 };
 use x11rb::protocol::xinput;
 use x11rb::protocol::xkb::ID as XkbId;
@@ -204,6 +205,17 @@ impl EventProcessor {
 
                 self.xinput_key_input(xev.as_mut(), state, &mut callback);
             },
+            // PATCH(steam-overlay): core pointer events replace XI2 Motion/Button on windows.
+            ty @ xlib::ButtonPress | ty @ xlib::ButtonRelease => {
+                let state = if ty == xlib::ButtonPress {
+                    ElementState::Pressed
+                } else {
+                    ElementState::Released
+                };
+
+                self.core_button_input(xev.as_ref(), state, &mut callback);
+            },
+            xlib::MotionNotify => self.core_mouse_motion(xev.as_ref(), &mut callback),
             xlib::GenericEvent => {
                 let wt = Self::window_target(&self.target);
                 let xev: GenericEventCookie =
@@ -1175,6 +1187,99 @@ impl EventProcessor {
         }
 
         for event in events {
+            callback(&self.target, event);
+        }
+    }
+
+    /// PATCH(steam-overlay): core `ButtonPress`/`ButtonRelease`, emitting what
+    /// `xinput2_button_input` emits for the XI2 equivalent.
+    ///
+    /// Core events carry no device id, so the virtual core pointer is reported. Core scrolling
+    /// arrives only as buttons 4-7 (one press/release pair per notch, no smooth-scroll
+    /// valuators), so a wheel step is emitted on press only.
+    fn core_button_input<T: 'static, F>(
+        &mut self,
+        xev: &XButtonEvent,
+        state: ElementState,
+        mut callback: F,
+    ) where
+        F: FnMut(&RootAEL, Event<T>),
+    {
+        let wt = Self::window_target(&self.target);
+        wt.xconn.set_timestamp(xev.time as xproto::Timestamp);
+
+        let window = xev.window as xproto::Window;
+        if !self.window_exists(window) {
+            return;
+        }
+        let window_id = mkwid(window);
+        let device_id = mkdid(util::VIRTUAL_CORE_POINTER);
+
+        if self.active_window == Some(window) {
+            self.update_mods_from_core_event(window_id, xev.state as u16, &mut callback);
+        }
+
+        let event = match xev.button {
+            xlib::Button1 => {
+                WindowEvent::MouseInput { device_id, state, button: MouseButton::Left }
+            },
+            xlib::Button2 => {
+                WindowEvent::MouseInput { device_id, state, button: MouseButton::Middle }
+            },
+            xlib::Button3 => {
+                WindowEvent::MouseInput { device_id, state, button: MouseButton::Right }
+            },
+            4..=7 => {
+                if state == ElementState::Released {
+                    return;
+                }
+                let delta = match xev.button {
+                    4 => MouseScrollDelta::LineDelta(0.0, 1.0),
+                    5 => MouseScrollDelta::LineDelta(0.0, -1.0),
+                    6 => MouseScrollDelta::LineDelta(1.0, 0.0),
+                    7 => MouseScrollDelta::LineDelta(-1.0, 0.0),
+                    _ => unreachable!(),
+                };
+                WindowEvent::MouseWheel { device_id, delta, phase: TouchPhase::Moved }
+            },
+            8 => WindowEvent::MouseInput { device_id, state, button: MouseButton::Back },
+            9 => WindowEvent::MouseInput { device_id, state, button: MouseButton::Forward },
+            x => WindowEvent::MouseInput { device_id, state, button: MouseButton::Other(x as u16) },
+        };
+
+        callback(&self.target, Event::WindowEvent { window_id, event });
+    }
+
+    /// PATCH(steam-overlay): core `MotionNotify`, emitting the `CursorMoved` that
+    /// `xinput2_mouse_motion` emits for XI2 motion. Core events have integer coordinates and no
+    /// valuators, so no `AxisMotion` events are produced.
+    fn core_mouse_motion<T: 'static, F>(&mut self, xev: &XMotionEvent, mut callback: F)
+    where
+        F: FnMut(&RootAEL, Event<T>),
+    {
+        let wt = Self::window_target(&self.target);
+        wt.xconn.set_timestamp(xev.time as xproto::Timestamp);
+
+        let window = xev.window as xproto::Window;
+        let window_id = mkwid(window);
+        let device_id = mkdid(util::VIRTUAL_CORE_POINTER);
+        let new_cursor_pos = (xev.x as f64, xev.y as f64);
+
+        let cursor_moved = self.with_window(window, |window| {
+            let mut shared_state_lock = window.shared_state_lock();
+            util::maybe_change(&mut shared_state_lock.cursor_pos, new_cursor_pos)
+        });
+
+        if cursor_moved == Some(true) {
+            if self.active_window == Some(window) {
+                self.update_mods_from_core_event(window_id, xev.state as u16, &mut callback);
+            }
+
+            let position = PhysicalPosition::new(new_cursor_pos.0, new_cursor_pos.1);
+            let event = Event::WindowEvent {
+                window_id,
+                event: WindowEvent::CursorMoved { device_id, position },
+            };
             callback(&self.target, event);
         }
     }

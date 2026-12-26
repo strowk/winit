@@ -257,10 +257,15 @@ impl UnownedWindow {
             };
         let mut visual = visualtype.map_or(x11rb::COPY_FROM_PARENT, |v| v.visual_id);
 
-        let window_attributes = {
+        // PATCH(steam-overlay): the window is created with Xlib's `XCreateWindow` (below), not
+        // x11rb, so these attributes are collected into an `XSetWindowAttributes`. The Steam
+        // overlay registers a game window only from its `XCreateWindow` hook; without that it
+        // never sets up its keyboard-text input for the window.
+        let (mut window_attributes, window_value_mask) = {
             use xproto::EventMask;
 
-            let mut aux = xproto::CreateWindowAux::new();
+            let mut attrs: ffi::XSetWindowAttributes = unsafe { std::mem::zeroed() };
+            let mut value_mask = ffi::CWEventMask | ffi::CWBorderPixel | ffi::CWColormap;
             let event_mask = EventMask::EXPOSURE
                 | EventMask::STRUCTURE_NOTIFY
                 | EventMask::VISIBILITY_CHANGE
@@ -272,10 +277,12 @@ impl UnownedWindow {
                 | EventMask::POINTER_MOTION
                 | EventMask::PROPERTY_CHANGE;
 
-            aux = aux.event_mask(event_mask).border_pixel(0);
+            attrs.event_mask = u32::from(event_mask) as c_long;
+            attrs.border_pixel = 0;
 
             if window_attrs.platform_specific.x11.override_redirect {
-                aux = aux.override_redirect(true as u32);
+                attrs.override_redirect = ffi::True;
+                value_mask |= ffi::CWOverrideRedirect;
             }
 
             // Add a colormap if needed.
@@ -293,12 +300,12 @@ impl UnownedWindow {
                     root,
                     visual,
                 ));
-                aux = aux.colormap(colormap);
+                attrs.colormap = colormap as ffi::Colormap;
             } else {
-                aux = aux.colormap(0);
+                attrs.colormap = 0;
             }
 
-            aux
+            (attrs, value_mask)
         };
 
         // Figure out the window's parent.
@@ -306,24 +313,62 @@ impl UnownedWindow {
 
         // finally creating the window
         let xwindow = {
-            let (x, y) = position.map_or((0, 0), Into::into);
-            let wid = leap!(xconn.xcb_connection().generate_id());
-            let result = xconn.xcb_connection().create_window(
-                depth,
-                wid,
-                parent,
-                x,
-                y,
-                dimensions.0.try_into().unwrap(),
-                dimensions.1.try_into().unwrap(),
-                0,
-                xproto::WindowClass::INPUT_OUTPUT,
-                visual,
-                &window_attributes,
-            );
-            leap!(leap!(result).check());
+            let (x, y): (i32, i32) = position.map_or((0, 0), Into::into);
 
-            wid
+            // Xlib takes a `Visual*`, not a visual id; null means CopyFromParent.
+            let mut visual_info: *mut ffi::XVisualInfo = std::ptr::null_mut();
+            let visual_ptr = if visual == x11rb::COPY_FROM_PARENT {
+                std::ptr::null_mut()
+            } else {
+                let mut template: ffi::XVisualInfo = unsafe { std::mem::zeroed() };
+                template.visualid = visual as ffi::VisualID;
+                let mut count = 0;
+                visual_info = unsafe {
+                    (xconn.xlib.XGetVisualInfo)(
+                        xconn.display,
+                        ffi::VisualIDMask,
+                        &mut template,
+                        &mut count,
+                    )
+                };
+                if visual_info.is_null() || count < 1 {
+                    return Err(os_error!(OsError::XError(
+                        X11Error::NoSuchVisual(visual).into()
+                    )));
+                }
+                unsafe { (*visual_info).visual }
+            };
+
+            // The colormap above was created through x11rb on the same connection; Xlib
+            // requests are queued after it, so it exists when the server handles this one.
+            let wid = unsafe {
+                (xconn.xlib.XCreateWindow)(
+                    xconn.display,
+                    parent as ffi::Window,
+                    x as c_int,
+                    y as c_int,
+                    dimensions.0 as c_uint,
+                    dimensions.1 as c_uint,
+                    0,
+                    depth as c_int,
+                    ffi::InputOutput as c_uint,
+                    visual_ptr,
+                    window_value_mask,
+                    &mut window_attributes,
+                )
+            };
+            if !visual_info.is_null() {
+                unsafe { (xconn.xlib.XFree)(visual_info.cast()) };
+            }
+
+            // Report creation errors synchronously, as x11rb's `.check()` did.
+            unsafe { (xconn.xlib.XSync)(xconn.display, ffi::False) };
+            leap!(xconn.check_errors());
+            if wid == 0 {
+                return Err(os_error!(OsError::Misc("XCreateWindow returned no window")));
+            }
+
+            wid as xproto::Window
         };
 
         // The COPY_FROM_PARENT is a special value for the visual used to copy
@@ -489,11 +534,17 @@ impl UnownedWindow {
             );
             leap!(result).ignore_error();
 
-            // Select XInput2 events
-            let mask = xinput::XIEventMask::MOTION
-                | xinput::XIEventMask::BUTTON_PRESS
-                | xinput::XIEventMask::BUTTON_RELEASE
-                | xinput::XIEventMask::ENTER
+            // Select XInput2 events.
+            //
+            // PATCH(steam-overlay): pointer motion and buttons are deliberately NOT selected
+            // through XInput2. Selecting XI2 Motion/ButtonPress/ButtonRelease on a window makes
+            // the server stop delivering the core MotionNotify/ButtonPress/ButtonRelease events
+            // to this client, and the Steam overlay (gameoverlayrenderer.so) only intercepts core
+            // pointer events, so it never receives mouse input. The core equivalents are already
+            // in the window's event mask above and are handled by `core_button_input` /
+            // `core_mouse_motion` in the event processor.
+            // See https://github.com/rust-windowing/winit/issues/843.
+            let mask = xinput::XIEventMask::ENTER
                 | xinput::XIEventMask::LEAVE
                 | xinput::XIEventMask::FOCUS_IN
                 | xinput::XIEventMask::FOCUS_OUT
